@@ -54,7 +54,7 @@ export async function readText(blob) {
 }
 
 // ---------- making sense of the text ----------
-const KEY = /\b(?:S\s*\/\s*N|SN|SER(?:IAL)?\.?\s*(?:NO|NUM(?:BER)?|#)?\.?)\s*[:#.\-]?\s*([A-Z0-9][A-Z0-9\-\/.]{3,24})/i;
+const KEY = /\b(?:S\s*[\/I1l|]\s*N|SN|SER(?:IAL)?\.?\s*(?:NO|NUM(?:BER)?|#)?\.?)\s*[:#.\-]?\s*([A-Z0-9][A-Z0-9\-\/.]{3,24})/i;
 const DATE = /^\d{1,4}[\/.-]\d{1,4}([\/.-]\d{1,4})?$/;
 
 function clean(tok) { return tok.replace(/^[^A-Z0-9]+|[^A-Z0-9]+$/gi, '').toUpperCase(); }
@@ -75,8 +75,7 @@ export function formatBarcode(raw, text = '') {
   let v = String(raw || '').replace(/^\]C1/, '').replace(/[\x1dè]/g, '').trim();
   if (!v) return '';
   const printed = gs1Printed(text).find((p) => digitsOf(p) === digitsOf(v));
-  if (printed) return printed;
-  if (/^8004\d{6,}$/.test(v)) return `(8004) ${v.slice(4)}`;
+  if (printed || /^8004\d{6,}$/.test(v)) return digitsOf(v); // full number, digits only (e.g. 8004855057000001020717)
   return v;
 }
 
@@ -90,12 +89,12 @@ export function findCodes(text, { serial: haveSerial = '', barcode: haveBarcode 
 
   // Barcode numbers: printed GS1 lines first, then long digit runs (groups on one line joined).
   const bc = [];
-  for (const g of gs1Printed(text)) { bc.push(g); bc.push(digitsOf(g)); }
+  for (const g of gs1Printed(text)) { bc.push(digitsOf(g)); bc.push(g); }
   for (const l of lines) {
     const runs = l.match(/\d[\d ]{7,40}\d/g) || [];
-    for (const r of runs) { const v = r.replace(/\s+/g, ' ').trim(); if (digitsOf(v).length >= 9) { bc.push(v); if (v.includes(' ')) bc.push(digitsOf(v)); } }
+    for (const r of runs) { const v = r.replace(/\s+/g, ' ').trim(); if (digitsOf(v).length >= 12) { bc.push(v); if (v.includes(' ')) bc.push(digitsOf(v)); } }
   }
-  const barcodeCands = uniq(bc).filter((v) => digitsOf(v) !== digitsOf(haveBarcode)).slice(0, 5);
+  const barcodeCands = uniq(bc).filter((v) => v !== haveBarcode).slice(0, 5);
   const bcDigits = new Set(bc.map(digitsOf));
   const partOfBarcode = (v) => { const d = digitsOf(v); return d.length >= 5 && [...bcDigits, digitsOf(haveBarcode)].some((x) => x && x.includes(d)) && !/[A-Z]/.test(v); };
 
@@ -109,7 +108,7 @@ export function findCodes(text, { serial: haveSerial = '', barcode: haveBarcode 
     const v = clean(tok);
     if (v.length < 5 || v.length > 22 || DATE.test(v)) continue;
     const digits = (v.match(/\d/g) || []).length;
-    if (digits < 3 || partOfBarcode(v)) continue;
+    if (digits < 3 || partOfBarcode(v) || /^P[I1\/]?N\d/.test(v)) continue;
     const score = (/[A-Z]/.test(v) ? 2 : 0) + (v.includes('-') ? 1 : 0) + Math.min(digits, 8) / 4;
     cands.push({ v, score });
   }

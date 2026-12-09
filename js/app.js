@@ -463,8 +463,8 @@ async function pumpOcr() {
       if (!d.serial && found.serial) { d.serial = found.serial; d.serialFrom = 'label'; }
       if (!d.barcode && found.barcode) d.barcode = found.barcode;
       d.serialCands = found.serialCands.filter((c) => norm(c) !== norm(d.serial));
-      d.barcodeCands = found.barcodeCands.filter((c) => norm(c) !== norm(d.barcode));
-      if (d.barcodeRaw) { const full = formatBarcode(d.barcodeRaw, d.ocrText); if (norm(full) !== norm(d.barcode) && !d.barcodeCands.includes(full)) d.barcodeCands.unshift(full); }
+      d.barcodeCands = found.barcodeCands.filter((c) => c !== d.barcode);
+      if (d.barcodeRaw) { const full = formatBarcode(d.barcodeRaw, d.ocrText); if (full !== d.barcode && !d.barcodeCands.includes(full)) d.barcodeCands.unshift(full); }
       if (!d.typeTouched) {
         const mem = await lookupMemory(d.serial, d.barcode);
         if (mem) { d.match = mem; d.type = TYPES.includes(mem.type) ? mem.type : 'Other'; if (d.type === 'Other') d.typeOther = mem.type; }
@@ -610,7 +610,7 @@ document.addEventListener('click', async (e) => {
       d[f] = v; if (f === 'serial') d.serialFrom = 'label';
       const key = f === 'serial' ? 'serialCands' : 'barcodeCands';
       d[key] = d[key].filter((c) => c !== v);
-      if (prev && norm(prev) !== norm(v) && !d[key].includes(prev)) d[key].push(prev); // keep the old value one tap away
+      if (prev && prev !== v && !d[key].includes(prev)) d[key].push(prev); // keep the old value one tap away
       render(); break;
     }
     case 'dictate': toggleDictation(); break;
