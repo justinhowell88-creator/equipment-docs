@@ -1,6 +1,7 @@
 import { db, uid, getSetting, setSetting, askPersistent, exportBackup, importBackup } from './db.js';
 import { TYPES, readEquipment, friendlyError } from './ai.js';
 import { buildReport } from './pdf.js';
+import { readText, findSerial, guessType, warmUp } from './ocr.js';
 
 // ---------- helpers ----------
 const $ = (s) => document.querySelector(s);
@@ -219,12 +220,17 @@ async function vItem() {
   await header(d.isNew ? 'New equipment' : 'Edit equipment', `${ap.code} / T${term.name} / ${lane.name}`);
   const ai = d.ai;
   let aiBox = '';
-  if (S.aiBusy) aiBox = '<div class="note info"><span class="spin"></span> Reading type, serial and TSA barcode…</div>';
+  if (d.ocrBusy) aiBox = '<div class="note info"><span class="spin"></span> Reading the label text…</div>';
+  else if (d.ocrError && !d.serial) aiBox = `<div class="note warn">${esc(d.ocrError)}</div>`;
+  if (aiBox) { /* shown */ }
+  else if (S.aiBusy) aiBox = '<div class="note info"><span class="spin"></span> Reading type, serial and TSA barcode…</div>';
   else if (d.aiError) aiBox = `<div class="note warn">${esc(d.aiError)}</div>`;
   else if (ai) aiBox = `<div class="note info">AI suggests <b>${esc(ai.type === 'Other' && ai.type_other ? ai.type_other : ai.type)}</b> (${esc(ai.confidence)} confidence)${ai.notes ? '. ' + esc(ai.notes) : ''}</div>`;
-  else if (!apiKey) aiBox = '<div class="note warn">Serial numbers can\'t be read automatically until you add your Claude API key. <button class="link" data-a="settings">Open Settings</button></div>';
-  else if (!navigator.onLine && d.photos.length) aiBox = '<div class="note muted">No signal. The AI will read these photos after you save, once signal returns.</div>';
+  else if (d.serialFrom === 'label' && d.serial) aiBox = '<div class="note ok">Serial read from the label. Check it matches.</div>';
+  else if (d.photos.length && !d.serial && d.ocrText !== undefined) aiBox = '<div class="note muted">No serial found yet. Take a close, straight photo of the data plate, or tap a number below.</div>';
   const match = d.match ? `<div class="note ok"><b>Matched from previous visit</b> · ${esc(fmtDate(d.match.date))}${d.match.where ? ', ' + esc(d.match.where) : ''}${d.match.type ? '. Recorded as ' + esc(d.match.type) : ''}.</div>` : '';
+  const cands = (d.candidates || []).length ? `<div class="stack-s"><div class="lbl">Text found on the labels. Tap to use as the serial</div><div class="chips">${d.candidates.map((c) => `<button class="chip sm" data-a="useSerial" data-v="${esc(c)}">${esc(c)}</button>`).join('')}</div></div>` : '';
+  const guess = d.typeGuess && d.type && !d.typeTouched ? `<div class="sub xs">Type guessed from the label text. Tap the right one if it's wrong.</div>` : '';
   const learn = ai && d.type && d.type !== ai.type ? `<div class="note learn">Got it. I'll remember this unit is a ${esc(d.type)}.</div>` : '';
   const short = d.photos.length < MIN_PHOTOS ? ` · add ${MIN_PHOTOS - d.photos.length} more` : '';
   return `<div class="pad">
@@ -238,10 +244,11 @@ async function vItem() {
       <button class="ph add" data-a="takePhoto">${icon.cam}<span>Take photo</span></button></div>
       <button class="link left" data-a="pickPhoto">Choose from library</button></div>
     ${aiBox}${match}
-    <div class="stack-s"><div class="between"><span class="lbl">Equipment type</span>${apiKey && d.photos.length && navigator.onLine && !S.aiBusy ? '<button class="link" data-a="runAI">Read photos again</button>' : ''}</div>
+    <div class="stack-s"><div class="between"><span class="lbl">Equipment type</span>${apiKey && d.photos.length && navigator.onLine && !S.aiBusy ? '<button class="link" data-a="runAI">Ask AI</button>' : ''}</div>
       <div class="chips">${TYPES.map((t) => `<button class="chip${t === d.type ? ' sel' : ''}" data-a="type" data-t="${esc(t)}">${esc(t)}</button>`).join('')}</div>
-      ${d.type === 'Other' ? `<input class="in" data-f-other value="${esc(d.typeOther || '')}" placeholder="What is it?">` : ''}${learn}</div>
+      ${guess}${d.type === 'Other' ? `<input class="in" data-f-other value="${esc(d.typeOther || '')}" placeholder="What is it?">` : ''}${learn}</div>
     <label class="field">Serial number<input class="in" data-field="serial" value="${esc(d.serial)}" autocapitalize="characters" autocomplete="off"></label>
+    ${cands}
     <label class="field">TSA barcode<input class="in" data-field="barcode" value="${esc(d.barcode)}" autocapitalize="characters" autocomplete="off"></label>
     <div class="card stack-s"><div class="between"><span class="lbl">Voice note</span>
       <button class="mic${S.listening ? ' rec' : ''}" data-a="dictate" aria-label="${S.listening ? 'Stop dictation' : 'Dictate a note'}">${icon.mic}</button></div>
@@ -282,8 +289,8 @@ async function vSettings() {
   try { const e = await navigator.storage.estimate(); usage = `${(e.usage / 1048576).toFixed(1)} MB used on this phone`; } catch (e) { /* ignore */ }
   return `<div class="pad">
     <label class="field">Your name (shown on reports)<input class="in" data-set="author" value="${esc(name)}"></label>
-    <label class="field">Claude API key<input class="in" data-set="apiKey" type="password" value="${esc(key)}" placeholder="sk-ant-…" autocomplete="off"></label>
-    <div class="sub xs">Used only to read equipment photos. It stays on this phone and is never put in backups. Get one at console.anthropic.com.</div>
+    <label class="field">Claude API key (optional)<input class="in" data-set="apiKey" type="password" value="${esc(key)}" placeholder="sk-ant-…" autocomplete="off"></label>
+    <div class="sub xs">Not needed. Serials and barcodes are read on the phone for free. A key adds an "Ask AI" button for labels the phone can't read. It stays on this phone and is never put in backups.</div>
     <div class="card stack-s"><div class="b">Backup</div>
       <div class="sub">Your data lives only on this phone. Save a backup now and then, and before switching phones.</div>
       <button class="btn ghost" data-a="exportBackup">Save backup file</button>
@@ -331,7 +338,7 @@ async function runDraftAI() {
     if (!d.typeTouched) { d.type = (mem && mem.type) || res.type; if (res.type === 'Other') d.typeOther = res.type_other; }
   } catch (e) { d.aiError = friendlyError(e); }
   S.aiBusy = false;
-  if (S.draft === d) { render(); if (d.aiAgain) { d.aiAgain = false; if (!d.serial || !d.barcode) runDraftAI(); } }
+  if (S.draft === d) render();
 }
 
 let queueRunning = false;
@@ -400,7 +407,7 @@ async function saveDraft() {
     id: d.id, laneId: d.laneId, dir: d.dir, type: d.type === 'Other' && d.typeOther ? d.typeOther : d.type,
     serial: d.serial.trim(), barcode: d.barcode.trim(), note: d.note.trim(), createdAt: d.createdAt, updatedAt: Date.now(),
     ai: d.ai || (old && old.ai) || null, needsReview: false,
-    aiStatus: d.ai ? 'done' : (old && old.aiStatus === 'done' ? 'done' : (apiKey && d.photos.length ? 'pending' : 'skipped')),
+    aiStatus: d.ai ? 'done' : (old && old.aiStatus === 'done' ? 'done' : (apiKey && d.photos.length && !d.serial.trim() ? 'pending' : 'skipped')),
   };
   await db.put('items', item);
   // photos: replace the set
@@ -432,13 +439,39 @@ async function addPhotos(files) {
     if (!d.barcode) { const code = await detectBarcode(blob); if (code) { d.barcode = code; toast('Barcode scanned from photo.'); } }
   }
   render();
-  // Read with AI right away, and again after each new photo while the serial, barcode or type is still missing.
-  if (!d.ai || !d.serial || !d.barcode) {
-    clearTimeout(aiTimer);
-    aiTimer = setTimeout(() => { if (S.draft === d) { if (S.aiBusy) d.aiAgain = true; else runDraftAI(); } }, 1200);
-  }
+  // Read the label text on the phone (free, offline), one photo at a time.
+  for (const p of d.photos.slice(before)) ocrQueue.push({ d, p });
+  pumpOcr();
 }
-let aiTimer;
+const ocrQueue = [];
+let ocrRunning = false;
+async function pumpOcr() {
+  if (ocrRunning) return;
+  ocrRunning = true;
+  while (ocrQueue.length) {
+    const { d, p } = ocrQueue.shift();
+    if (S.draft !== d || !d.photos.includes(p)) continue;
+    d.ocrBusy = true; render();
+    try {
+      const text = await readText(p.blob);
+      d.ocrText = (d.ocrText || '') + '\n' + text;
+      const found = findSerial(d.ocrText, [d.barcode]);
+      if (!d.serial && found.serial) { d.serial = found.serial; d.serialFrom = 'label'; }
+      d.candidates = found.candidates.filter((c) => c !== norm(d.serial));
+      if (!d.typeTouched) {
+        const mem = await lookupMemory(d.serial, d.barcode);
+        if (mem) { d.match = mem; d.type = TYPES.includes(mem.type) ? mem.type : 'Other'; if (d.type === 'Other') d.typeOther = mem.type; }
+        else if (!d.type) { const g = guessType(d.ocrText); if (g) { d.type = g; d.typeGuess = true; } }
+      }
+    } catch (e) { d.ocrError = 'Could not read text on this phone yet' + (navigator.onLine ? '.' : ' (it needs signal once to download the reader).'); }
+    d.ocrBusy = ocrQueue.some((q) => q.d === d);
+    if (S.draft === d) render();
+  }
+  ocrRunning = false;
+  // Optional: if a Claude key is set and the serial is still blank, let the AI try.
+  const d = S.draft;
+  if (d && !d.serial && !d.ai && !S.aiBusy && d.photos.length && navigator.onLine && (await getSetting('apiKey'))) runDraftAI();
+}
 
 async function openItem(itemId, laneId, dir) {
   if (itemId) {
@@ -563,7 +596,8 @@ document.addEventListener('click', async (e) => {
     case 'pickPhoto': pickFile('library'); break;
     case 'rmPhoto': S.draft.photos.splice(+b.dataset.k, 1); render(); break;
     case 'runAI': S.draft.ai = null; S.draft.typeTouched = false; runDraftAI(); break;
-    case 'type': S.draft.type = b.dataset.t; S.draft.typeTouched = true; render(); break;
+    case 'type': S.draft.type = b.dataset.t; S.draft.typeTouched = true; S.draft.typeGuess = false; render(); break;
+    case 'useSerial': S.draft.serial = b.dataset.v; S.draft.serialFrom = 'label'; S.draft.candidates = S.draft.candidates.filter((c) => c !== b.dataset.v); render(); break;
     case 'dictate': toggleDictation(); break;
     case 'saveItem': saveDraft(); break;
     case 'deleteItem': {
@@ -639,4 +673,6 @@ history.replaceState({ d: 1 }, '');
 askPersistent();
 render(true);
 processQueue();
+if (navigator.onLine) setTimeout(warmUp, 1500);
+window.addEventListener('online', () => setTimeout(warmUp, 1500));
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
