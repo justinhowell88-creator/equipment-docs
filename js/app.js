@@ -1,7 +1,7 @@
 import { db, uid, getSetting, setSetting, askPersistent, exportBackup, importBackup } from './db.js';
 import { TYPES, readEquipment, friendlyError } from './ai.js';
 import { buildReport } from './pdf.js';
-import { readText, findCodes, formatBarcode, guessType, warmUp } from './ocr.js';
+import { readText, findCodes, formatBarcode, guessType, warmUp, learnRule } from './ocr.js';
 
 // ---------- helpers ----------
 const $ = (s) => document.querySelector(s);
@@ -227,8 +227,11 @@ async function vItem() {
   else if (d.aiError) aiBox = `<div class="note warn">${esc(d.aiError)}</div>`;
   else if (ai) aiBox = `<div class="note info">AI suggests <b>${esc(ai.type === 'Other' && ai.type_other ? ai.type_other : ai.type)}</b> (${esc(ai.confidence)} confidence)${ai.notes ? '. ' + esc(ai.notes) : ''}</div>`;
   else if (d.serialFrom === 'label' && d.serial) aiBox = '<div class="note ok">Serial read from the label. Check it matches.</div>';
+  else if (d.serialFrom === 'rule' && d.serial) aiBox = '<div class="note ok">Serial filled in the way you picked it last time for this kind of label. Check it matches.</div>';
   else if (d.serialFrom === 'guess' && d.serial) aiBox = '<div class="note ok">Serial filled in from the label (best match). Check it, or tap another number below.</div>';
-  else if (d.photos.length && !d.serial && d.ocrText !== undefined) aiBox = '<div class="note muted">No serial found yet. Take a close, straight photo of the data plate, or tap a number below.</div>';
+  else if (d.photos.length && !d.serial && d.ocrText !== undefined) aiBox = (d.serialCands || []).length
+    ? '<div class="note muted">No serial found yet. Tap the right number below, or take a closer photo of the data plate.</div>'
+    : '<div class="note muted">Couldn\'t read a serial from these photos. Take a close, straight photo of the data plate, or type it in.</div>';
   const match = d.match ? `<div class="note ok"><b>Matched from previous visit</b> · ${esc(fmtDate(d.match.date))}${d.match.where ? ', ' + esc(d.match.where) : ''}${d.match.type ? '. Recorded as ' + esc(d.match.type) : ''}.</div>` : '';
   const chipRow = (list, field, label) => (list || []).length ? `<div class="stack-s"><div class="lbl">${label}</div><div class="chips">${list.map((c) => `<button class="chip sm" data-a="useCand" data-to="${field}" data-v="${esc(c)}">${esc(c)}</button>`).join('')}</div></div>` : '';
   const cands = chipRow(d.serialCands, 'serial', 'Other numbers on the labels. Tap to use as the serial');
@@ -423,6 +426,14 @@ async function saveDraft() {
   const memo = { type: item.type, date: Date.now(), where: `Terminal ${term.name}, ${lane.name}` };
   if (item.serial) await db.put('memory', { key: 'serial:' + norm(item.serial), ...memo });
   if (item.barcode) await db.put('memory', { key: 'barcode:' + norm(item.barcode), ...memo });
+  // Learn where this maker puts the serial (from the number you tapped or typed), so next time it fills in by itself.
+  if (item.serial && d.ocrText && d.serialFrom !== 'label') {
+    const rule = learnRule(d.ocrText, item.serial);
+    if (rule) {
+      const rules = (await getSetting('serialRules', [])).filter((r) => !(r.anchor === rule.anchor && r.segs === rule.segs && r.shape === rule.shape));
+      rules.unshift(rule); await setSetting('serialRules', rules.slice(0, 30));
+    }
+  }
   if (d.ai && d.ai.type && d.type !== d.ai.type) {
     const list = await getSetting('corrections', []);
     list.push(`A unit${item.serial ? ' with serial ' + item.serial : ''} that looked like a ${d.ai.type} was actually a ${item.type}.`);
@@ -436,15 +447,18 @@ async function saveDraft() {
 
 async function addPhotos(files) {
   const d = S.draft; if (!d) return;
-  const before = d.photos.length;
+  const fresh = [];
   for (const f of files) {
     const blob = await compress(f);
-    d.photos.push({ id: uid(), blob, caption: CAPTIONS[d.photos.length] || 'Detail' });
-    if (!d.barcode) { const code = await detectBarcode(blob); if (code) { d.barcodeRaw = code; d.barcode = formatBarcode(code, d.ocrText || ''); toast('Barcode scanned from photo.'); } }
+    const p = { id: uid(), blob, caption: CAPTIONS[d.photos.length] || 'Detail' };
+    d.photos.push(p);
+    // The full-size original is kept only until its text is read: small print needs the pixels.
+    fresh.push({ d, p, src: f });
+    if (!d.barcode) { const code = await detectBarcode(f); if (code) { d.barcodeRaw = code; d.barcode = formatBarcode(code, d.ocrText || ''); toast('Barcode scanned from photo.'); } }
   }
   render();
   // Read the label text on the phone (free, offline), one photo at a time.
-  for (const p of d.photos.slice(before)) ocrQueue.push({ d, p });
+  ocrQueue.push(...fresh);
   pumpOcr();
 }
 const ocrQueue = [];
@@ -453,17 +467,17 @@ async function pumpOcr() {
   if (ocrRunning) return;
   ocrRunning = true;
   while (ocrQueue.length) {
-    const { d, p } = ocrQueue.shift();
+    const { d, p, src } = ocrQueue.shift();
     if (S.draft !== d || !d.photos.includes(p)) continue;
     d.ocrBusy = true; render();
     try {
-      const text = await readText(p.blob);
+      const text = await readText(src || p.blob, { needBarcode: !d.barcode });
       d.ocrText = (d.ocrText || '') + '\n' + text;
       if (d.barcodeRaw) { const f = formatBarcode(d.barcodeRaw, d.ocrText); if (norm(f) === norm(d.barcode) || d.barcode === d.barcodeRaw) d.barcode = f; }
-      const found = findCodes(d.ocrText, { serial: d.serial, barcode: d.barcode });
+      const found = findCodes(d.ocrText, { serial: d.serial, barcode: d.barcode, rules: await getSetting('serialRules', []) });
       // A clear "S/N" read beats an earlier guess, as long as you haven't typed over it.
       const untouched = !d.serial || (d.serialFrom === 'guess' && d.serial === d.serialAuto);
-      if (found.serial && untouched && found.serial !== d.serial) { if (d.serial) found.serialCands.push(d.serial); d.serial = found.serial; d.serialFrom = 'label'; d.serialAuto = d.serial; }
+      if (found.serial && untouched && found.serial !== d.serial) { if (d.serial) found.serialCands.push(d.serial); d.serial = found.serial; d.serialFrom = found.fromRule ? 'rule' : 'label'; d.serialAuto = d.serial; }
       else if (!d.serial && found.guess) { d.serial = found.guess; d.serialFrom = 'guess'; d.serialAuto = d.serial; }
       if (!d.barcode && found.barcode) d.barcode = found.barcode;
       d.serialCands = found.serialCands.filter((c) => norm(c) !== norm(d.serial));
@@ -611,7 +625,7 @@ document.addEventListener('click', async (e) => {
     case 'useCand': {
       const f = b.dataset.to, v = b.dataset.v, d = S.draft;
       const prev = d[f];
-      d[f] = v; if (f === 'serial') d.serialFrom = 'label';
+      d[f] = v; if (f === 'serial') d.serialFrom = 'picked';
       const key = f === 'serial' ? 'serialCands' : 'barcodeCands';
       d[key] = d[key].filter((c) => c !== v);
       if (prev && prev !== v && !d[key].includes(prev)) d[key].push(prev); // keep the old value one tap away

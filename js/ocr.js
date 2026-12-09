@@ -35,36 +35,42 @@ async function getWorker() {
 // Download the reader's files in the background so they are on the phone before you lose signal.
 export function warmUp() { getWorker().catch(() => {}); }
 
-async function prep(blob, rotate = 0) {
+async function prep(blob, rotate = 0, filter = 'grayscale(1) contrast(1.35)', max = 1600) {
   const bmp = await createImageBitmap(blob);
-  const s = Math.min(1, 2200 / Math.max(bmp.width, bmp.height));
+  const s = Math.min(1, max / Math.max(bmp.width, bmp.height));
   const w = Math.round(bmp.width * s), h = Math.round(bmp.height * s);
   const c = document.createElement('canvas');
   c.width = rotate % 180 ? h : w; c.height = rotate % 180 ? w : h;
   const g = c.getContext('2d');
-  g.filter = 'grayscale(1) contrast(1.35)';
+  g.filter = filter;
   g.translate(c.width / 2, c.height / 2); g.rotate((rotate * Math.PI) / 180); g.drawImage(bmp, -w / 2, -h / 2, w, h);
   return c;
 }
 
-// Score how much real text came back (words of 3+ letters/digits, weighted by confidence).
-function quality(data) {
-  const words = (data.text || '').match(/[A-Za-z0-9][A-Za-z0-9\-\/]{2,}/g) || [];
-  return words.length * ((data.confidence || 50) / 100);
-}
-
-export async function readText(blob) {
+export async function readText(blob, { needBarcode = true } = {}) {
   const worker = await getWorker();
-  let best = (await worker.recognize(await prep(blob))).data;
-  // Photo taken sideways or upside down? Try the other ways round and keep the best read.
-  if (quality(best) < 12 || (best.confidence || 0) < 55) {
-    for (const rot of [90, 270, 180]) {
-      const d = (await worker.recognize(await prep(blob, rot))).data;
-      if (quality(d) > quality(best)) best = d;
-      if (quality(best) >= 12 && (best.confidence || 0) >= 55) break;
+  const run = async (rot, filter, max) => (await worker.recognize(await prep(blob, rot, filter, max))).data;
+  let best = await run(0);
+  let text = best.text || '';
+  // Glare, texture or a photo of a screen: add a softer second pass and keep both readings.
+  if ((best.confidence || 0) < 60) {
+    const soft = await run(0, 'grayscale(1) blur(1px) contrast(1.6)');
+    text += '\n' + (soft.text || '');
+    if ((soft.confidence || 0) > (best.confidence || 0)) best = soft;
+  }
+  // Very poor read: the photo may be sideways. Only switch if another way round is clearly better.
+  if ((best.confidence || 0) < 45) {
+    for (const rot of [90, 270]) {
+      const d = await run(rot);
+      if ((d.confidence || 0) > (best.confidence || 0) + 15) { best = d; text = d.text || ''; break; }
     }
   }
-  return best.text || '';
+  // No full TSA barcode number yet: small print needs more pixels, so read once more at full size.
+  if (needBarcode && !/8004\D{0,3}\d{9}/.test(text)) {
+    const big = await run(0, 'grayscale(1) contrast(1.5)', 2800);
+    text += '\n' + (big.text || '');
+  }
+  return text;
 }
 
 // ---------- making sense of the text ----------
@@ -102,11 +108,14 @@ function fixTsaPrefix(body) {
   }
   return body;
 }
+// Digits OCR often mixes up on small print (5/6, 0/8, 3/8, 1/7) count as half a mistake.
+const LOOKALIKE = new Set(['56', '65', '08', '80', '38', '83', '17', '71', '69', '96']);
+function subCost(x, y) { return x === y ? 0 : LOOKALIKE.has(x + y) ? 0.5 : 1; }
 function editDistance(a, b) {
   const dp = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
   for (let j = 1; j <= b.length; j++) dp[0][j] = j;
   for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++) {
-    dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + subCost(a[i - 1], b[j - 1]));
   }
   return dp[a.length][b.length];
 }
@@ -124,7 +133,7 @@ export function formatBarcode(raw, text = '') {
  * Pulls likely serial numbers and TSA barcode numbers out of label text.
  * Returns { serial, serialCands, barcode, barcodeCands }.
  */
-export function findCodes(text, { serial: haveSerial = '', barcode: haveBarcode = '' } = {}) {
+export function findCodes(text, { serial: haveSerial = '', barcode: haveBarcode = '', rules = [] } = {}) {
   const lines = text.split(/\n+/).map((l) => l.trim()).filter(Boolean);
   const used = new Set([digitsOf(haveBarcode), norm(haveSerial)].filter(Boolean));
 
@@ -137,9 +146,11 @@ export function findCodes(text, { serial: haveSerial = '', barcode: haveBarcode 
   }
   const barcodeCands = uniq(bc).filter((v) => v !== haveBarcode).slice(0, 5);
   const bcDigits = new Set(bc.map(digitsOf));
-  const partOfBarcode = (v) => { const d = digitsOf(v); return d.length >= 5 && [...bcDigits, digitsOf(haveBarcode)].some((x) => x && x.includes(d)) && !/[A-Z]/.test(v); };
+  const partOfBarcode = (v) => { const d = digitsOf(v); if (!/[A-Z]/.test(v) && d.length >= 8 && d.length <= 11 && editDistance(d, TSA_PREFIX) <= 2) return true; return d.length >= 5 && [...bcDigits, digitsOf(haveBarcode)].some((x) => x && x.includes(d)) && !/[A-Z]/.test(v); };
 
   let serial = '';
+  let ruleSerial = '';
+  for (const r of rules) { const v = applyRule(r, lines); if (v && !partOfBarcode(v)) { ruleSerial = v; break; } }
   for (const l of lines) {
     const m = l.match(KEY);
     if (m) { const v = clean(m[1]); if (/\d/.test(v) && v.length >= 4 && !used.has(norm(v)) && !partOfBarcode(v)) { serial = v; break; } }
@@ -157,23 +168,61 @@ export function findCodes(text, { serial: haveSerial = '', barcode: haveBarcode 
       if (digits < 3 || partOfBarcode(v) || /^P[I1\/]?N\d/.test(v) || /^\d{3}-\d{3}-\d{4}$/.test(v)) continue;
       const score = (/[A-Z]/.test(v) ? 2 : 0) + (v.includes('-') ? 1 : 0) + Math.min(digits, 8) / 4 + (nearSn ? 6 : 0) - (bad ? 5 : 0);
       cands.push({ v, score, bad });
+      // IDs like 1340.0046K02-101639-HX: offer each long-number part on its own too.
+      const segs = v.split('-');
+      if (segs.length >= 2) for (const seg of segs) if (/^\d{5,10}$/.test(seg) && !partOfBarcode(seg)) cands.push({ v: seg, score: score - 0.5 + (/^ID\b/i.test(line) ? 2 : 0), bad });
     }
   }
   cands.sort((a, b) => b.score - a.score);
   // No "S/N" found: use the strongest serial-looking number that isn't next to a model/part/standard label.
   let guess = '';
   if (!serial) { const g = cands.find((c) => !c.bad && /[A-Z]/.test(c.v) && /\d{3}/.test(c.v) && c.v.includes('-')) || cands.find((c) => !c.bad && c.score >= 4); if (g) guess = g.v; }
+  let fromRule = false;
+  if (!serial && ruleSerial) { serial = ruleSerial; fromRule = true; }
   const best = serial || guess;
   const serialCands = uniq(cands.map((c) => c.v)).filter((v) => norm(v) !== norm(best) && norm(v) !== norm(haveSerial)).slice(0, 5);
-  return { serial, guess, serialCands, barcode: barcodeCands[0] && gs1Printed(text).length ? barcodeCands[0] : '', barcodeCands };
+  return { serial, fromRule, guess, serialCands, barcode: barcodeCands[0] && gs1Printed(text).length ? barcodeCands[0] : '', barcodeCands };
 }
 const norm = (v) => String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+
+// ---------- learning where a maker puts the serial ----------
+// A rule says: on the line that starts with ANCHOR (for example "ID"), the serial is part N of the dash-separated code.
+const tokenRe = /[A-Z0-9][A-Z0-9.\-\/]{4,40}/gi;
+export function learnRule(text, serial) {
+  const want = norm(serial); if (!want || want.length < 4) return null;
+  for (const line of text.split(/\n+/)) {
+    const toks = line.match(tokenRe) || [];
+    for (const tok of toks) {
+      const segs = tok.toUpperCase().split('-');
+      const idx = segs.findIndex((x) => norm(x) === want);
+      if (idx === -1 || segs.length < 2) continue;
+      const anchor = norm(line.slice(0, line.toUpperCase().indexOf(tok.toUpperCase())).split(/\s+/).filter(Boolean).pop() || '');
+      return { anchor, segs: segs.length, idx, shape: segs.map((x) => (/^\d+$/.test(x) ? 'n' + x.length : 'x')).join('|') };
+    }
+  }
+  return null;
+}
+function applyRule(rule, lines) {
+  for (const line of lines) {
+    const toks = line.match(tokenRe) || [];
+    for (const tok of toks) {
+      const segs = tok.toUpperCase().split('-');
+      if (segs.length !== rule.segs) continue;
+      const before = norm(line.slice(0, line.toUpperCase().indexOf(tok.toUpperCase())).split(/\s+/).filter(Boolean).pop() || '');
+      if (rule.anchor && before !== rule.anchor) continue;
+      const seg = segs[rule.idx];
+      const shape = rule.shape.split('|')[rule.idx];
+      if (shape.startsWith('n') ? new RegExp('^\\d{' + Math.max(4, +shape.slice(1) - 1) + ',' + (+shape.slice(1) + 1) + '}$').test(seg) : seg) return seg;
+    }
+  }
+  return '';
+}
 function uniq(list) { const seen = new Set(); return list.filter((v) => { const k = v.toUpperCase(); if (!v || seen.has(k)) return false; seen.add(k); return true; }); }
 
 // Words on labels that point to an equipment type. Only a suggestion; you confirm it.
 const TYPE_WORDS = [
   ['CT', /\b(COMPUTED\s+TOMOGRAPHY|CTIX|CT[\s-]?80|CT[\s-]?\d{2,3}DR|INTELLIGENT\s+CT|\bCT\s+SCANNER)\b/i],
-  ['AIT', /\b(PRO\s*VISION|ADVANCED\s+IMAGING|MILLIMETER\s+WAVE|AIT)\b/i],
+  ['AIT', /\b(PRO\s*VISION|ADVANCED\s+IMAGING|MILLIMETER\s+WAVE|QPS\s*\d{2,4}|R&S\s*QPS|ROHDE|SECURITY\s+SCANNER|BODY\s+SCANNER|AIT)\b/i],
   ['ETD', /\b(ITEMISER|IONSCAN|TRACE\s+DETECT|EXPLOSIVES?\s+TRACE|ETD|QS-?B\d{3,4})\b/i],
   ['WTMD', /\b(METOR|PD\s*6500|CEIA|WALK[\s-]*THROUGH|GARRETT|WTMD|METAL\s+DETECTOR)\b/i],
   ['CAT', /\b(CREDENTIAL\s+AUTHENTICATION|CAT[\s-]?2|CAT\s+UNIT)\b/i],
