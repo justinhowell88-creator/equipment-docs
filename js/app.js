@@ -227,6 +227,7 @@ async function vItem() {
   else if (d.aiError) aiBox = `<div class="note warn">${esc(d.aiError)}</div>`;
   else if (ai) aiBox = `<div class="note info">AI suggests <b>${esc(ai.type === 'Other' && ai.type_other ? ai.type_other : ai.type)}</b> (${esc(ai.confidence)} confidence)${ai.notes ? '. ' + esc(ai.notes) : ''}</div>`;
   else if (d.serialFrom === 'label' && d.serial) aiBox = '<div class="note ok">Serial read from the label. Check it matches.</div>';
+  else if (d.serialFrom === 'guess' && d.serial) aiBox = '<div class="note ok">Serial filled in from the label (best match). Check it, or tap another number below.</div>';
   else if (d.photos.length && !d.serial && d.ocrText !== undefined) aiBox = '<div class="note muted">No serial found yet. Take a close, straight photo of the data plate, or tap a number below.</div>';
   const match = d.match ? `<div class="note ok"><b>Matched from previous visit</b> · ${esc(fmtDate(d.match.date))}${d.match.where ? ', ' + esc(d.match.where) : ''}${d.match.type ? '. Recorded as ' + esc(d.match.type) : ''}.</div>` : '';
   const chipRow = (list, field, label) => (list || []).length ? `<div class="stack-s"><div class="lbl">${label}</div><div class="chips">${list.map((c) => `<button class="chip sm" data-a="useCand" data-to="${field}" data-v="${esc(c)}">${esc(c)}</button>`).join('')}</div></div>` : '';
@@ -460,7 +461,10 @@ async function pumpOcr() {
       d.ocrText = (d.ocrText || '') + '\n' + text;
       if (d.barcodeRaw) { const f = formatBarcode(d.barcodeRaw, d.ocrText); if (norm(f) === norm(d.barcode) || d.barcode === d.barcodeRaw) d.barcode = f; }
       const found = findCodes(d.ocrText, { serial: d.serial, barcode: d.barcode });
-      if (!d.serial && found.serial) { d.serial = found.serial; d.serialFrom = 'label'; }
+      // A clear "S/N" read beats an earlier guess, as long as you haven't typed over it.
+      const untouched = !d.serial || (d.serialFrom === 'guess' && d.serial === d.serialAuto);
+      if (found.serial && untouched && found.serial !== d.serial) { if (d.serial) found.serialCands.push(d.serial); d.serial = found.serial; d.serialFrom = 'label'; d.serialAuto = d.serial; }
+      else if (!d.serial && found.guess) { d.serial = found.guess; d.serialFrom = 'guess'; d.serialAuto = d.serial; }
       if (!d.barcode && found.barcode) d.barcode = found.barcode;
       d.serialCands = found.serialCands.filter((c) => norm(c) !== norm(d.serial));
       d.barcodeCands = found.barcodeCands.filter((c) => c !== d.barcode);
