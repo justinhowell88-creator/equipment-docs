@@ -78,3 +78,9 @@ details summary{cursor:pointer;font-weight:600;min-height:28px}
 .sheet-btns{display:flex;gap:10px}.sheet-btns .btn{flex:1}
 @media(prefers-reduced-motion:reduce){.spin,.mic.rec{animation:none}.toast{transition:none}}
 .chip.sm{height:40px;font-size:14px;font-weight:600;font-family:ui-monospace,Menlo,monospace}
+.tag.bad{background:#FDECEA;color:#B42318}
+.check{display:flex;align-items:center;gap:10px;margin-top:10px;padding:12px 14px;border:1.5px solid #D5DAE3;border-radius:12px;background:#fff;font-weight:600;font-size:16px}
+.check input{width:22px;height:22px;accent-color:#B42318}
+.check.on{border-color:#E4B4AE;background:#FDECEA;color:#B42318}
+.ph.add.bad{border-color:#E4B4AE;color:#B42318;background:#FDECEA}
+.dmg .lbl{color:#B42318}

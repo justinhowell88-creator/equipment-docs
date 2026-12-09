@@ -9,6 +9,7 @@ const $ = (s) => document.querySelector(s);
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const norm = (s) => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 const fmtDate = (ts) => new Date(ts).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+const DAMAGE = 'Damage';
 const CAPTIONS = ['Front', 'Data plate / serial', 'TSA barcode', 'Rear / side', 'Detail', 'Detail', 'Detail', 'Detail'];
 const MIN_PHOTOS = 3;
 const icon = {
@@ -204,9 +205,9 @@ async function vLane() {
     const ph = await photosOf(i.id);
     const status = i.aiStatus === 'pending' ? '<span class="tag wait">AI waiting</span>'
       : i.needsReview ? '<span class="tag review">Check AI</span>'
-      : ph.length < MIN_PHOTOS ? `<span class="tag wait">${ph.length}/${MIN_PHOTOS} photos</span>` : '';
+      : ph.filter((x) => x.caption !== DAMAGE).length < MIN_PHOTOS ? `<span class="tag wait">${ph.filter((x) => x.caption !== DAMAGE).length}/${MIN_PHOTOS} photos</span>` : '';
     return `<button class="card item" data-a="editItem" data-id="${i.id}"><div class="thumb">${ph[0] ? `<img alt="" src="${photoURL(ph[0])}">` : icon.machine}</div>
-      <div class="grow"><div class="flex"><span class="type">${esc(i.type || '?')}</span><span class="sub xs">${ph.length} photos · ${fmtDate(i.createdAt)}</span></div>
+      <div class="grow"><div class="flex"><span class="type">${esc(i.type || '?')}</span>${i.damaged ? '<span class="tag bad">Damaged</span>' : ''}<span class="sub xs">${ph.length} photos · ${fmtDate(i.createdAt)}</span></div>
       <div class="b sm mt">S/N ${esc(i.serial || '-')}</div><div class="sub xs">Barcode ${esc(i.barcode || '-')}</div></div>${status}</button>`;
   }));
   const seg = (d) => `<button class="segb${r.dir === d ? ' on' : ''}" data-a="dir" data-d="${d}" aria-pressed="${r.dir === d}">${d === 'in' ? 'Incoming' : 'Outgoing'} <span class="cnt">${its.filter((i) => i.dir === d).length}</span></button>`;
@@ -246,15 +247,24 @@ async function vItem() {
   const bcands = chipRow(d.barcodeCands, 'barcode', 'Numbers that look like the TSA barcode. Tap to use');
   const guess = d.typeGuess && d.type && !d.typeTouched ? `<div class="sub xs">Type guessed from the label text. Tap the right one if it's wrong.</div>` : '';
   const learn = ai && d.type && d.type !== ai.type ? `<div class="note learn">Got it. I'll remember this unit is a ${esc(d.type)}.</div>` : '';
-  const short = d.photos.length < MIN_PHOTOS ? ` · add ${MIN_PHOTOS - d.photos.length} more` : '';
+  const indexed = d.photos.map((p, k) => [p, k]);
+  const dmg = indexed.filter(([p]) => p.caption === DAMAGE), main = indexed.filter(([p]) => p.caption !== DAMAGE);
+  const short = main.length < MIN_PHOTOS ? ` · add ${MIN_PHOTOS - main.length} more` : '';
+  const thumb = (p, k) => `<figure class="ph"><img alt="${esc(p.caption)}" src="${photoURL(p)}">
+        <button class="x" data-a="rmPhoto" data-k="${k}" aria-label="Remove photo">×</button>
+        <select data-cap="${k}" aria-label="Photo label">${[...new Set([...CAPTIONS, DAMAGE, p.caption])].map((c) => `<option${c === p.caption ? ' selected' : ''}>${esc(c)}</option>`).join('')}</select></figure>`;
   return `<div class="pad">
     <div class="stack-s"><div class="lbl">This equipment is</div><div class="seg" role="group" aria-label="Incoming or outgoing">
       <button class="segb${d.dir === 'in' ? ' on' : ''}" data-a="draftDir" data-d="in" aria-pressed="${d.dir === 'in'}">Incoming</button>
-      <button class="segb${d.dir === 'out' ? ' on' : ''}" data-a="draftDir" data-d="out" aria-pressed="${d.dir === 'out'}">Outgoing</button></div></div>
-    <div class="stack-s"><div class="lbl">Photos (${d.photos.length})${short}</div>
-      <div class="photos">${d.photos.map((p, k) => `<figure class="ph"><img alt="${esc(p.caption)}" src="${photoURL(p)}">
-        <button class="x" data-a="rmPhoto" data-k="${k}" aria-label="Remove photo">×</button>
-        <select data-cap="${k}" aria-label="Photo label">${[...new Set([...CAPTIONS, p.caption])].map((c) => `<option${c === p.caption ? ' selected' : ''}>${esc(c)}</option>`).join('')}</select></figure>`).join('')}
+      <button class="segb${d.dir === 'out' ? ' on' : ''}" data-a="draftDir" data-d="out" aria-pressed="${d.dir === 'out'}">Outgoing</button></div>
+      <label class="check${d.damaged ? ' on' : ''}"><input type="checkbox" data-damaged ${d.damaged ? 'checked' : ''}> Damaged</label></div>
+    ${d.damaged || dmg.length ? `<div class="stack-s dmg"><div class="lbl">Damage photos (${dmg.length})</div>
+      ${dmg.length ? '' : '<div class="note warn">Take a photo of the damage. Add as many as you need.</div>'}
+      <div class="photos">${dmg.map(([p, k]) => thumb(p, k)).join('')}
+      <button class="ph add bad" data-a="takePhoto" data-dmg="1">${icon.cam}<span>Take damage photo</span></button></div>
+      <button class="link left" data-a="pickPhoto" data-dmg="1">Choose damage photos from library</button></div>` : ''}
+    <div class="stack-s"><div class="lbl">Photos (${main.length})${short}</div>
+      <div class="photos">${main.map(([p, k]) => thumb(p, k)).join('')}
       <button class="ph add" data-a="takePhoto">${icon.cam}<span>Take photo</span></button></div>
       <button class="link left" data-a="pickPhoto">Choose from library</button></div>
     ${aiBox}${match}
@@ -410,8 +420,13 @@ function toggleDictation() {
 async function saveDraft() {
   const d = S.draft;
   if (!d.type) { toast('Pick the equipment type.'); return; }
-  if (d.photos.length < MIN_PHOTOS) {
-    const ok = await dialog({ title: `Only ${d.photos.length} photo${d.photos.length === 1 ? '' : 's'}`, body: `Items usually have at least ${MIN_PHOTOS}. Save anyway?`, buttons: [{ label: 'Add more photos', value: false, kind: 'ghost' }, { label: 'Save anyway', value: true }] });
+  if (d.damaged && !d.photos.some((p) => p.caption === DAMAGE)) {
+    const ok = await dialog({ title: 'No damage photo yet', body: 'This item is marked Damaged. Add a photo of the damage?', buttons: [{ label: 'Add damage photo', value: false, kind: 'ghost' }, { label: 'Save anyway', value: true }] });
+    if (!ok) return;
+  }
+  const mainN = d.photos.filter((p) => p.caption !== DAMAGE).length;
+  if (mainN < MIN_PHOTOS) {
+    const ok = await dialog({ title: `Only ${mainN} photo${mainN === 1 ? '' : 's'}`, body: `Items usually have at least ${MIN_PHOTOS}. Save anyway?`, buttons: [{ label: 'Add more photos', value: false, kind: 'ghost' }, { label: 'Save anyway', value: true }] });
     if (!ok) return;
   }
   const lane = await db.get('lanes', d.laneId);
@@ -420,7 +435,7 @@ async function saveDraft() {
   const apiKey = await getSetting('apiKey');
   const item = {
     id: d.id, laneId: d.laneId, dir: d.dir, type: d.type === 'Other' && d.typeOther ? d.typeOther : d.type,
-    serial: d.serial.trim(), barcode: d.barcode.trim(), note: d.note.trim(), createdAt: d.createdAt, updatedAt: Date.now(),
+    serial: d.serial.trim(), barcode: d.barcode.trim(), note: d.note.trim(), damaged: !!d.damaged, createdAt: d.createdAt, updatedAt: Date.now(),
     ai: d.ai || (old && old.ai) || null, needsReview: false,
     aiStatus: d.ai ? 'done' : (old && old.aiStatus === 'done' ? 'done' : (apiKey && d.photos.length && !d.serial.trim() ? 'pending' : 'skipped')),
   };
@@ -453,12 +468,13 @@ async function saveDraft() {
   processQueue();
 }
 
-async function addPhotos(files) {
+async function addPhotos(files, damage = false) {
   const d = S.draft; if (!d) return;
   const fresh = [];
   for (const f of files) {
     const blob = await compress(f);
-    const p = { id: uid(), blob, caption: CAPTIONS[d.photos.length] || 'Detail' };
+    if (damage) { d.photos.push({ id: uid(), blob, caption: DAMAGE }); continue; } // no label to read on a damage photo
+    const p = { id: uid(), blob, caption: CAPTIONS[d.photos.filter((x) => x.caption !== DAMAGE).length] || 'Detail' };
     d.photos.push(p);
     // The full-size original is kept only until its text is read: small print needs the pixels.
     fresh.push({ d, p, src: f });
@@ -514,13 +530,14 @@ async function openItem(itemId, laneId, dir) {
     S.draft = { ...it, isNew: false, type: known ? it.type : 'Other', typeOther: known ? '' : it.type, typeTouched: true,
       photos: ph.map((p) => ({ id: p.id, blob: p.blob, caption: p.caption })), match: null, aiError: null };
   } else {
-    S.draft = { id: uid(), isNew: true, laneId, dir, type: '', typeOther: '', serial: '', barcode: '', note: '', createdAt: Date.now(), photos: [], ai: null, typeTouched: false };
+    S.draft = { id: uid(), isNew: true, laneId, dir, type: '', typeOther: '', serial: '', barcode: '', note: '', damaged: false, createdAt: Date.now(), photos: [], ai: null, typeTouched: false };
   }
   go('item');
 }
 
 const fileIn = $('#file');
 let fileMode = 'camera';
+let pickDamage = false;
 fileIn.addEventListener('change', async () => {
   const files = [...fileIn.files]; fileIn.value = '';
   if (fileMode === 'restore') {
@@ -528,7 +545,7 @@ fileIn.addEventListener('change', async () => {
     try { await importBackup(files[0]); toast('Backup restored.'); render(); } catch (e) { toast(e.message || 'Could not read that file.'); }
     return;
   }
-  if (files.length) addPhotos(files);
+  if (files.length) addPhotos(files, pickDamage);
 });
 function pickFile(mode) {
   fileMode = mode;
@@ -649,8 +666,8 @@ document.addEventListener('click', async (e) => {
     case 'newItem': openItem(null, r.id, r.dir || 'in'); break;
     case 'editItem': openItem(b.dataset.id); break;
     case 'draftDir': S.draft.dir = b.dataset.d; render(); break;
-    case 'takePhoto': pickFile('camera'); break;
-    case 'pickPhoto': pickFile('library'); break;
+    case 'takePhoto': pickDamage = !!b.dataset.dmg; pickFile('camera'); break;
+    case 'pickPhoto': pickDamage = !!b.dataset.dmg; pickFile('library'); break;
     case 'rmPhoto': S.draft.photos.splice(+b.dataset.k, 1); render(); break;
     case 'runAI': S.draft.ai = null; S.draft.typeTouched = false; runDraftAI(); break;
     case 'type': S.draft.type = b.dataset.t; S.draft.typeTouched = true; S.draft.typeGuess = false; render(); break;
@@ -734,6 +751,7 @@ document.addEventListener('input', (e) => {
 document.addEventListener('change', async (e) => {
   const t = e.target, r = route();
   if (S.draft && t.dataset.field === 'laneId') { S.draft.laneId = t.value; render(); }
+  if (S.draft && t.hasAttribute('data-damaged')) { S.draft.damaged = t.checked; render(); }
   if (S.draft && t.dataset.cap !== undefined) S.draft.photos[+t.dataset.cap].caption = t.value;
   if (S.draft && (t.dataset.field === 'serial' || t.dataset.field === 'barcode')) {
     const mem = await lookupMemory(S.draft.serial, S.draft.barcode);

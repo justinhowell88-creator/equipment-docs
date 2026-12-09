@@ -8,6 +8,7 @@ const INK = [30, 30, 36];
 const MUTE = [90, 90, 102];
 const LIGHT = [243, 241, 246];
 const LILAC = [217, 207, 232];
+const RED = [180, 35, 24];
 
 const PAGE_W = 612, PAGE_H = 792, M = 43;     // letter, 0.6in margins
 const TOP = 70, BOTTOM = PAGE_H - 58;
@@ -68,9 +69,10 @@ export async function buildReport(r, progress = () => {}) {
   y += 32 + (titleLines.length - 1) * 24 + 14;
 
   const inN = allItems.filter((i) => i.dir === 'in').length;
+  const dmgN = allItems.filter((i) => i.damaged).length;
   const meta = [
     ['Date', fmtDate(r.date), 'Documented by', r.author || ''],
-    ['Checkpoints', r.checkpoints || '-', 'Items', `${allItems.length}  (${inN} incoming, ${allItems.length - inN} outgoing)`],
+    ['Checkpoints', r.checkpoints || '-', 'Items', `${allItems.length}  (${inN} in, ${allItems.length - inN} out${dmgN ? `, ${dmgN} damaged` : ''})`],
   ];
   doc.setFillColor(...LIGHT); doc.rect(M, y, CW, 44, 'F');
   meta.forEach((row, i) => {
@@ -116,11 +118,13 @@ export async function buildReport(r, progress = () => {}) {
         for (const it of g.items) {
           progress(`Adding item ${++done} of ${allItems.length}…`);
           const imgs = [];
-          for (const p of it.photos) imgs.push({ ...(await photoForPdf(p.blob)), caption: p.caption });
+          // Damage photos go last in the grid, with a red caption.
+          const ordered = [...it.photos.filter((p) => p.caption !== 'Damage'), ...it.photos.filter((p) => p.caption === 'Damage')];
+          for (const p of ordered) imgs.push({ ...(await photoForPdf(p.blob)), caption: p.caption });
           const rows = Math.max(1, Math.ceil(imgs.length / 4));
           doc.setFontSize(9);
           const noteLines = it.note ? doc.splitTextToSize('Voice note: ' + it.note, CW) : [];
-          const itemH = 26 + rows * (PH_H + PH_GAP + 10) + noteLines.length * 12 + 12;
+          const itemH = 26 + (it.damaged ? 15 : 0) + rows * (PH_H + PH_GAP + 10) + noteLines.length * 12 + 12;
           const headH = (termHeaderPending ? 44 : 0) + (laneHeaderPending ? 26 : 0) + (groupHeaderPending ? 18 : 0);
           need(headH + itemH);
 
@@ -147,7 +151,14 @@ export async function buildReport(r, progress = () => {}) {
           text('S/N', M + 90, y + 13.5, { color: LILAC }); text(it.serial || '-', M + 108, y + 13.5, { color: [255, 255, 255] });
           text('Barcode', M + 235, y + 13.5, { color: LILAC }); text(it.barcode || '-', M + 272, y + 13.5, { color: [255, 255, 255] });
           text(`${fmtDate(it.createdAt)}  |  ${imgs.length} photos`, PAGE_W - M - 7, y + 13.5, { color: LILAC, align: 'right' });
-          y += 26;
+          y += 20;
+          if (it.damaged) {
+            const nd = it.photos.filter((p) => p.caption === 'Damage').length;
+            doc.setFillColor(...RED); doc.rect(M, y, CW, 15, 'F');
+            text(`DAMAGED${nd ? `  |  ${nd} damage photo${nd === 1 ? '' : 's'}` : ''}`, M + 7, y + 10.5, { size: 8.5, bold: true, color: [255, 255, 255] });
+            y += 15;
+          }
+          y += 6;
 
           // photo grid, 4 across
           imgs.forEach((im, k) => {
@@ -157,7 +168,9 @@ export async function buildReport(r, progress = () => {}) {
             const s = Math.min(PH_W / im.w, PH_H / im.h);
             const w = im.w * s, h = im.h * s;
             doc.addImage(im.url, 'JPEG', x0 + (PH_W - w) / 2, y0 + (PH_H - h) / 2, w, h, undefined, 'FAST');
-            text(im.caption || `Photo ${k + 1}`, x0, y0 + PH_H + 8, { size: 7, color: MUTE });
+            const isDmg = im.caption === 'Damage';
+            if (isDmg) { doc.setDrawColor(...RED); doc.setLineWidth(1.5); doc.rect(x0, y0, PH_W, PH_H); }
+            text(im.caption || `Photo ${k + 1}`, x0, y0 + PH_H + 8, { size: 7, bold: isDmg, color: isDmg ? RED : MUTE });
           });
           y += rows * (PH_H + PH_GAP + 10);
           if (noteLines.length) {
@@ -178,7 +191,7 @@ export async function buildReport(r, progress = () => {}) {
     text('Equipment list', M, y + 10, { size: 14, bold: true, color: DP });
     text(`${allItems.length} items, by terminal and lane`, PAGE_W - M, y + 10, { color: MUTE, align: 'right' });
     y += 22;
-    const cols = [['Terminal', 56], ['Lane', 74], ['In/Out', 44], ['Type', 62], ['Serial number', 134], ['TSA barcode', CW - 370]];
+    const cols = [['Terminal', 50], ['Lane', 62], ['In/Out', 40], ['Type', 56], ['Serial number', 128], ['TSA barcode', 132], ['Damaged', CW - 468]];
     const ROW = 16;
     const head = () => {
       doc.setFillColor(...DP); doc.rect(M, y, CW, 18, 'F');
@@ -190,12 +203,12 @@ export async function buildReport(r, progress = () => {}) {
     for (const t of r.terminals) for (const lane of t.lanes) for (const d of ['in', 'out']) for (const it of lane.items.filter((i) => i.dir === d)) {
       if (y + ROW > BOTTOM) { newPage(); head(); }
       if (n++ % 2) { doc.setFillColor(...LIGHT); doc.rect(M, y, CW, ROW, 'F'); }
-      const vals = [t.name, lane.name, d === 'in' ? 'In' : 'Out', it.type || '-', it.serial || '-', it.barcode || '-'];
+      const vals = [t.name, lane.name, d === 'in' ? 'In' : 'Out', it.type || '-', it.serial || '-', it.barcode || '-', it.damaged ? 'Yes' : ''];
       let x = M;
       vals.forEach((v, i) => {
         doc.setFont('helvetica', 'normal'); doc.setFontSize(8.5);
         let s = String(v); while (s.length > 1 && doc.getTextWidth(s) > cols[i][1] - 8) s = s.slice(0, -1);
-        text(s, x + 5, y + 11, { size: 8.5 }); x += cols[i][1];
+        text(s, x + 5, y + 11, { size: 8.5, bold: i === 6, color: i === 6 ? RED : INK }); x += cols[i][1];
       });
       doc.setDrawColor(...GR); doc.setLineWidth(0.4); doc.line(M, y + ROW, M + CW, y + ROW);
       y += ROW;
