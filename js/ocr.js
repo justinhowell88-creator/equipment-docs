@@ -59,38 +59,72 @@ const DATE = /^\d{1,4}[\/.-]\d{1,4}([\/.-]\d{1,4})?$/;
 
 function clean(tok) { return tok.replace(/^[^A-Z0-9]+|[^A-Z0-9]+$/gi, '').toUpperCase(); }
 
-/** Returns { serial: string (best guess or ''), candidates: string[] } */
-export function findSerial(text, exclude = []) {
+const digitsOf = (v) => String(v || '').replace(/\D/g, '');
+
+// GS1-style printed numbers such as "(8004) 855057000 001020717", kept exactly as printed.
+function gs1Printed(text) {
+  const out = [];
+  const re = /[(\[{]\s*(\d{2,4})\s*[)\]}]\s*(\d[\d ]{4,40}\d)/g;
+  let m;
+  while ((m = re.exec(text))) out.push(`(${m[1]}) ${m[2].replace(/\s+/g, ' ').trim()}`);
+  return out;
+}
+
+/** Turns a decoded barcode into the number as printed on the sticker, e.g. "(8004) 855057000 001020717". */
+export function formatBarcode(raw, text = '') {
+  let v = String(raw || '').replace(/^\]C1/, '').replace(/[\x1dè]/g, '').trim();
+  if (!v) return '';
+  const printed = gs1Printed(text).find((p) => digitsOf(p) === digitsOf(v));
+  if (printed) return printed;
+  if (/^8004\d{6,}$/.test(v)) return `(8004) ${v.slice(4)}`;
+  return v;
+}
+
+/**
+ * Pulls likely serial numbers and TSA barcode numbers out of label text.
+ * Returns { serial, serialCands, barcode, barcodeCands }.
+ */
+export function findCodes(text, { serial: haveSerial = '', barcode: haveBarcode = '' } = {}) {
   const lines = text.split(/\n+/).map((l) => l.trim()).filter(Boolean);
-  const ex = new Set(exclude.map((e) => String(e || '').toUpperCase().replace(/[^A-Z0-9]/g, '')).filter(Boolean));
+  const used = new Set([digitsOf(haveBarcode), norm(haveSerial)].filter(Boolean));
+
+  // Barcode numbers: printed GS1 lines first, then long digit runs (groups on one line joined).
+  const bc = [];
+  for (const g of gs1Printed(text)) { bc.push(g); bc.push(digitsOf(g)); }
+  for (const l of lines) {
+    const runs = l.match(/\d[\d ]{7,40}\d/g) || [];
+    for (const r of runs) { const v = r.replace(/\s+/g, ' ').trim(); if (digitsOf(v).length >= 9) { bc.push(v); if (v.includes(' ')) bc.push(digitsOf(v)); } }
+  }
+  const barcodeCands = uniq(bc).filter((v) => digitsOf(v) !== digitsOf(haveBarcode)).slice(0, 5);
+  const bcDigits = new Set(bc.map(digitsOf));
+  const partOfBarcode = (v) => { const d = digitsOf(v); return d.length >= 5 && [...bcDigits, digitsOf(haveBarcode)].some((x) => x && x.includes(d)) && !/[A-Z]/.test(v); };
+
   let serial = '';
   for (const l of lines) {
     const m = l.match(KEY);
-    if (m) { const v = clean(m[1]); if (/\d/.test(v) && v.length >= 4 && !ex.has(v.replace(/[^A-Z0-9]/g, ''))) { serial = v; break; } }
+    if (m) { const v = clean(m[1]); if (/\d/.test(v) && v.length >= 4 && !used.has(norm(v)) && !partOfBarcode(v)) { serial = v; break; } }
   }
-  const seen = new Set();
   const cands = [];
   for (const tok of text.split(/[\s,;:]+/)) {
     const v = clean(tok);
     if (v.length < 5 || v.length > 22 || DATE.test(v)) continue;
     const digits = (v.match(/\d/g) || []).length;
-    if (digits < 3) continue;
-    const key = v.replace(/[^A-Z0-9]/g, '');
-    if (seen.has(key) || ex.has(key)) continue;
-    seen.add(key);
+    if (digits < 3 || partOfBarcode(v)) continue;
     const score = (/[A-Z]/.test(v) ? 2 : 0) + (v.includes('-') ? 1 : 0) + Math.min(digits, 8) / 4;
     cands.push({ v, score });
   }
   cands.sort((a, b) => b.score - a.score);
-  const candidates = cands.map((c) => c.v).filter((v) => v !== serial).slice(0, 5);
-  return { serial, candidates };
+  const serialCands = uniq(cands.map((c) => c.v)).filter((v) => norm(v) !== norm(serial) && norm(v) !== norm(haveSerial)).slice(0, 5);
+  return { serial, serialCands, barcode: barcodeCands[0] && gs1Printed(text).length ? barcodeCands[0] : '', barcodeCands };
 }
+const norm = (v) => String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+function uniq(list) { const seen = new Set(); return list.filter((v) => { const k = v.toUpperCase(); if (!v || seen.has(k)) return false; seen.add(k); return true; }); }
 
 // Words on labels that point to an equipment type. Only a suggestion; you confirm it.
 const TYPE_WORDS = [
   ['CT', /\b(COMPUTED\s+TOMOGRAPHY|CTIX|CT[\s-]?80|CT[\s-]?\d{2,3}DR|INTELLIGENT\s+CT|\bCT\s+SCANNER)\b/i],
   ['AIT', /\b(PRO\s*VISION|ADVANCED\s+IMAGING|MILLIMETER\s+WAVE|AIT)\b/i],
-  ['ETD', /\b(ITEMISER|IONSCAN|TRACE\s+DETECT|EXPLOSIVES?\s+TRACE|ETD|QS-?B220)\b/i],
+  ['ETD', /\b(ITEMISER|IONSCAN|TRACE\s+DETECT|EXPLOSIVES?\s+TRACE|ETD|QS-?B\d{3,4})\b/i],
   ['WTMD', /\b(METOR|PD\s*6500|CEIA|WALK[\s-]*THROUGH|GARRETT|WTMD|METAL\s+DETECTOR)\b/i],
   ['CAT', /\b(CREDENTIAL\s+AUTHENTICATION|CAT[\s-]?2|CAT\s+UNIT)\b/i],
   ['BLS', /\b(BOTTLED\s+LIQUIDS?|LIQUID\s+SCANNER|BLS)\b/i],

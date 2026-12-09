@@ -1,7 +1,7 @@
 import { db, uid, getSetting, setSetting, askPersistent, exportBackup, importBackup } from './db.js';
 import { TYPES, readEquipment, friendlyError } from './ai.js';
 import { buildReport } from './pdf.js';
-import { readText, findSerial, guessType, warmUp } from './ocr.js';
+import { readText, findCodes, formatBarcode, guessType, warmUp } from './ocr.js';
 
 // ---------- helpers ----------
 const $ = (s) => document.querySelector(s);
@@ -229,7 +229,9 @@ async function vItem() {
   else if (d.serialFrom === 'label' && d.serial) aiBox = '<div class="note ok">Serial read from the label. Check it matches.</div>';
   else if (d.photos.length && !d.serial && d.ocrText !== undefined) aiBox = '<div class="note muted">No serial found yet. Take a close, straight photo of the data plate, or tap a number below.</div>';
   const match = d.match ? `<div class="note ok"><b>Matched from previous visit</b> · ${esc(fmtDate(d.match.date))}${d.match.where ? ', ' + esc(d.match.where) : ''}${d.match.type ? '. Recorded as ' + esc(d.match.type) : ''}.</div>` : '';
-  const cands = (d.candidates || []).length ? `<div class="stack-s"><div class="lbl">Text found on the labels. Tap to use as the serial</div><div class="chips">${d.candidates.map((c) => `<button class="chip sm" data-a="useSerial" data-v="${esc(c)}">${esc(c)}</button>`).join('')}</div></div>` : '';
+  const chipRow = (list, field, label) => (list || []).length ? `<div class="stack-s"><div class="lbl">${label}</div><div class="chips">${list.map((c) => `<button class="chip sm" data-a="useCand" data-to="${field}" data-v="${esc(c)}">${esc(c)}</button>`).join('')}</div></div>` : '';
+  const cands = chipRow(d.serialCands, 'serial', 'Other numbers on the labels. Tap to use as the serial');
+  const bcands = chipRow(d.barcodeCands, 'barcode', 'Numbers that look like the TSA barcode. Tap to use');
   const guess = d.typeGuess && d.type && !d.typeTouched ? `<div class="sub xs">Type guessed from the label text. Tap the right one if it's wrong.</div>` : '';
   const learn = ai && d.type && d.type !== ai.type ? `<div class="note learn">Got it. I'll remember this unit is a ${esc(d.type)}.</div>` : '';
   const short = d.photos.length < MIN_PHOTOS ? ` · add ${MIN_PHOTOS - d.photos.length} more` : '';
@@ -250,6 +252,7 @@ async function vItem() {
     <label class="field">Serial number<input class="in" data-field="serial" value="${esc(d.serial)}" autocapitalize="characters" autocomplete="off"></label>
     ${cands}
     <label class="field">TSA barcode<input class="in" data-field="barcode" value="${esc(d.barcode)}" autocapitalize="characters" autocomplete="off"></label>
+    ${bcands}
     <div class="card stack-s"><div class="between"><span class="lbl">Voice note</span>
       <button class="mic${S.listening ? ' rec' : ''}" data-a="dictate" aria-label="${S.listening ? 'Stop dictation' : 'Dictate a note'}">${icon.mic}</button></div>
       <textarea class="in ta" data-field="note" placeholder="${S.speech ? 'Tap the mic and talk, or type here.' : 'Tap here, then use the mic on your keyboard to talk.'}">${esc(d.note)}</textarea>
@@ -436,7 +439,7 @@ async function addPhotos(files) {
   for (const f of files) {
     const blob = await compress(f);
     d.photos.push({ id: uid(), blob, caption: CAPTIONS[d.photos.length] || 'Detail' });
-    if (!d.barcode) { const code = await detectBarcode(blob); if (code) { d.barcode = code; toast('Barcode scanned from photo.'); } }
+    if (!d.barcode) { const code = await detectBarcode(blob); if (code) { d.barcodeRaw = code; d.barcode = formatBarcode(code, d.ocrText || ''); toast('Barcode scanned from photo.'); } }
   }
   render();
   // Read the label text on the phone (free, offline), one photo at a time.
@@ -455,9 +458,13 @@ async function pumpOcr() {
     try {
       const text = await readText(p.blob);
       d.ocrText = (d.ocrText || '') + '\n' + text;
-      const found = findSerial(d.ocrText, [d.barcode]);
+      if (d.barcodeRaw) { const f = formatBarcode(d.barcodeRaw, d.ocrText); if (norm(f) === norm(d.barcode) || d.barcode === d.barcodeRaw) d.barcode = f; }
+      const found = findCodes(d.ocrText, { serial: d.serial, barcode: d.barcode });
       if (!d.serial && found.serial) { d.serial = found.serial; d.serialFrom = 'label'; }
-      d.candidates = found.candidates.filter((c) => c !== norm(d.serial));
+      if (!d.barcode && found.barcode) d.barcode = found.barcode;
+      d.serialCands = found.serialCands.filter((c) => norm(c) !== norm(d.serial));
+      d.barcodeCands = found.barcodeCands.filter((c) => norm(c) !== norm(d.barcode));
+      if (d.barcodeRaw) { const full = formatBarcode(d.barcodeRaw, d.ocrText); if (norm(full) !== norm(d.barcode) && !d.barcodeCands.includes(full)) d.barcodeCands.unshift(full); }
       if (!d.typeTouched) {
         const mem = await lookupMemory(d.serial, d.barcode);
         if (mem) { d.match = mem; d.type = TYPES.includes(mem.type) ? mem.type : 'Other'; if (d.type === 'Other') d.typeOther = mem.type; }
@@ -597,7 +604,15 @@ document.addEventListener('click', async (e) => {
     case 'rmPhoto': S.draft.photos.splice(+b.dataset.k, 1); render(); break;
     case 'runAI': S.draft.ai = null; S.draft.typeTouched = false; runDraftAI(); break;
     case 'type': S.draft.type = b.dataset.t; S.draft.typeTouched = true; S.draft.typeGuess = false; render(); break;
-    case 'useSerial': S.draft.serial = b.dataset.v; S.draft.serialFrom = 'label'; S.draft.candidates = S.draft.candidates.filter((c) => c !== b.dataset.v); render(); break;
+    case 'useCand': {
+      const f = b.dataset.to, v = b.dataset.v, d = S.draft;
+      const prev = d[f];
+      d[f] = v; if (f === 'serial') d.serialFrom = 'label';
+      const key = f === 'serial' ? 'serialCands' : 'barcodeCands';
+      d[key] = d[key].filter((c) => c !== v);
+      if (prev && norm(prev) !== norm(v) && !d[key].includes(prev)) d[key].push(prev); // keep the old value one tap away
+      render(); break;
+    }
     case 'dictate': toggleDictation(); break;
     case 'saveItem': saveDraft(); break;
     case 'deleteItem': {
