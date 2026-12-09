@@ -108,6 +108,11 @@ window.addEventListener('popstate', () => { if (S.stack.length > 1) { S.stack.po
 const lanesOf = async (terminalId) => (await db.byIndex('lanes', 'terminalId', terminalId)).sort((a, b) => a.order - b.order);
 const terminalsOf = async (airportId) => (await db.byIndex('terminals', 'airportId', airportId)).sort((a, b) => a.order - b.order);
 const itemsOf = async (laneId) => (await db.byIndex('items', 'laneId', laneId)).sort((a, b) => a.createdAt - b.createdAt);
+// Deleting removes everything underneath (items and their photos) from this phone.
+async function delLane(id) { for (const it of await itemsOf(id)) { for (const p of await photosOf(it.id)) await db.del('photos', p.id); await db.del('items', it.id); } await db.del('lanes', id); }
+async function delTerminal(id) { for (const l of await lanesOf(id)) await delLane(l.id); await db.del('terminals', id); }
+async function countUnder(lanes) { let n = 0; for (const l of lanes) n += (await itemsOf(l.id)).length; return n; }
+const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
 const photosOf = async (itemId) => (await db.byIndex('photos', 'itemId', itemId)).sort((a, b) => a.order - b.order);
 async function pendingAI() { return (await db.all('items')).filter((i) => i.aiStatus === 'pending').length; }
 function dirSummary(items) {
@@ -174,14 +179,16 @@ async function vAirport() {
         <button class="link" data-a="toggleEdit">${S.editLanes ? 'Done' : 'Edit lanes'}</button></div>
       ${rows.join('') || '<div class="empty">No lanes yet.</div>'}
       <button class="btn ghost" data-a="addLane">+ Add lane</button>
-      ${retired.length ? `<details class="card"><summary>Retired lanes (${retired.length})</summary>${retired.map((l) => `<div class="between pad-s"><span>${esc(l.name)}</span><button class="link" data-a="laneRestore" data-id="${l.id}">Restore</button></div>`).join('')}</details>` : ''}`;
+      ${retired.length ? `<details class="card"><summary>Retired lanes (${retired.length})</summary>${retired.map((l) => `<div class="between pad-s"><span>${esc(l.name)}</span><span><button class="link" data-a="laneRestore" data-id="${l.id}">Restore</button> · <button class="link" data-a="laneDelete" data-id="${l.id}">Delete</button></span></div>`).join('')}</details>` : ''}
+      ${S.editLanes ? `<button class="btn danger" data-a="termDelete" data-id="${term.id}">Delete Terminal ${esc(term.name)}</button>` : ''}`;
   }
   return `<div class="pad">
     <div class="stack-s"><div class="lbl">Terminal</div><div class="chips">
       ${terms.map((t) => `<button class="chip${t.id === r.terminalId ? ' sel' : ''}" data-a="term" data-id="${t.id}">${esc(t.name)}</button>`).join('')}
       <button class="chip add" data-a="addTerm">+ Terminal</button></div></div>
     ${term ? lanesHtml : '<div class="empty">Add a terminal (for example A, B or D).</div>'}
-    <button class="btn ghost" data-a="report">Build report</button></div>`;
+    <button class="btn ghost" data-a="report">Build report</button>
+    <button class="btn danger" data-a="airportDelete">Delete airport</button></div>`;
 }
 
 async function vLane() {
@@ -610,6 +617,30 @@ document.addEventListener('click', async (e) => {
         if (ok) await db.del('lanes', lane.id);
       }
       render(); break;
+    }
+    case 'laneDelete': {
+      const lane = await db.get('lanes', b.dataset.id);
+      const n = (await itemsOf(lane.id)).length;
+      const ok = await dialog({ title: `Delete ${lane.name} for good?`, body: `Its ${plural(n, 'item')} and their photos will be removed from this phone. This can't be undone.`, buttons: [{ label: 'Cancel', value: false, kind: 'ghost' }, { label: 'Delete', value: true, kind: 'danger' }] });
+      if (ok) await delLane(lane.id);
+      render(); break;
+    }
+    case 'termDelete': {
+      const term = await db.get('terminals', b.dataset.id);
+      const lanes = await lanesOf(term.id), n = await countUnder(lanes);
+      const ok = await dialog({ title: `Delete Terminal ${term.name}?`, body: `This removes ${plural(lanes.length, 'lane')} and ${plural(n, 'item')} with their photos from this phone. This can't be undone.`, buttons: [{ label: 'Cancel', value: false, kind: 'ghost' }, { label: 'Delete terminal', value: true, kind: 'danger' }] });
+      if (!ok) break;
+      await delTerminal(term.id); r.terminalId = null; S.editLanes = false; render(); break;
+    }
+    case 'airportDelete': {
+      const ap = await db.get('airports', r.id);
+      const terms = await terminalsOf(ap.id);
+      let lanes = []; for (const t of terms) lanes = lanes.concat(await lanesOf(t.id));
+      const n = await countUnder(lanes);
+      const ok = await dialog({ title: `Delete ${ap.code}?`, body: `This removes ${ap.name}: ${plural(terms.length, 'terminal')}, ${plural(lanes.length, 'lane')} and ${plural(n, 'item')} with their photos from this phone. This can't be undone. Make a backup in Settings first if you might need it.`, buttons: [{ label: 'Cancel', value: false, kind: 'ghost' }, { label: 'Delete airport', value: true, kind: 'danger' }] });
+      if (!ok) break;
+      for (const t of terms) await delTerminal(t.id);
+      await db.del('airports', ap.id); back(); break;
     }
     case 'laneRestore': { const lane = await db.get('lanes', b.dataset.id); lane.retired = false; await db.put('lanes', lane); render(); break; }
     case 'lane': go('lane', { id: b.dataset.id }); break;

@@ -1,6 +1,6 @@
 // Offline support: keeps the app's own files on the phone so it opens with no signal.
 // Bump VERSION whenever any app file changes.
-const VERSION = 'v8';
+const VERSION = 'v9';
 const CACHE = 'equipdocs-' + VERSION;
 const FILES = ['./', 'index.html', 'styles.css', 'manifest.webmanifest', 'js/app.js', 'js/db.js', 'js/ai.js', 'js/pdf.js', 'js/ocr.js',
   'vendor/jspdf.umd.min.js', 'vendor/zxing-library-0.23.0.min.js', 'vendor/anthropic-sdk-1.14.0.mjs', 'icons/icon-192.png', 'icons/icon-512.png'];
