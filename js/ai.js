@@ -40,11 +40,11 @@ const SCHEMA = {
 
 const SYSTEM = `You help a field technician document TSA airport checkpoint security equipment from phone photos.
 Equipment types: CT (computed tomography checked-bag/carry-on scanner), AIT (advanced imaging technology body scanner), ETD (explosives trace detector, desktop unit), WTMD (walk-through metal detector archway), CAT (credential authentication technology ID reader), BLS (bottled liquid scanner), AT X-ray (advanced technology 2D x-ray), EMD (enhanced metal detector / hand wand), Other.
-From the photos, pick the type, read the manufacturer serial number from the data plate, and read the TSA property barcode number (the digits printed with the barcode sticker).
+From the photos, pick the type, read the manufacturer serial number from the data plate or serial label (it may be on any of the photos; check every one), and read the TSA property barcode number (the digits printed with the barcode sticker).
 Copy numbers character for character. If a value is not legible, return an empty string rather than guessing.`;
 
 /**
- * @param {Blob[]} photos up to 4 photos of one unit
+ * @param {Blob[]} photos up to 6 photos of one unit
  * @param {{apiKey:string, hints:string[]}} opts
  * @returns {Promise<{type,type_other,serial,barcode,confidence,notes}>}
  */
@@ -53,7 +53,7 @@ export async function readEquipment(photos, { apiKey, hints = [] }) {
   const Anthropic = await loadSdk();
   const client = new Anthropic({ apiKey, dangerouslyAllowBrowser: true, maxRetries: 2 });
 
-  const images = await Promise.all(photos.slice(0, 4).map(async (b) => ({
+  const images = await Promise.all(photos.slice(0, 6).map(async (b) => ({
     type: 'image',
     source: { type: 'base64', media_type: 'image/jpeg', data: await toBase64Jpeg(b) },
   })));

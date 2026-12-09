@@ -55,14 +55,43 @@ async function compress(file, maxSide = 1600, q = 0.82) {
   c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
   return new Promise((res) => c.toBlob(res, 'image/jpeg', q));
 }
+// Reads barcodes on the phone itself (no signal or AI needed).
 async function detectBarcode(blob) {
   try {
-    if (!('BarcodeDetector' in window)) return '';
-    const det = new window.BarcodeDetector();
-    const codes = await det.detect(await createImageBitmap(blob));
-    const c = codes.find((x) => x.rawValue && x.format !== 'qr_code') || codes[0];
-    return c ? c.rawValue : '';
-  } catch (e) { return ''; }
+    if ('BarcodeDetector' in window) {
+      const det = new window.BarcodeDetector();
+      const codes = await det.detect(await createImageBitmap(blob));
+      const c = codes.find((x) => x.rawValue && x.format !== 'qr_code') || codes[0];
+      if (c && c.rawValue) return c.rawValue;
+    }
+  } catch (e) { /* fall through to ZXing */ }
+  return zxingDecode(blob);
+}
+async function zxingDecode(blob) {
+  const Z = window.ZXing; if (!Z) return '';
+  const bmp = await createImageBitmap(blob);
+  const hints = new Map();
+  hints.set(Z.DecodeHintType.TRY_HARDER, true);
+  hints.set(Z.DecodeHintType.POSSIBLE_FORMATS, [Z.BarcodeFormat.CODE_128, Z.BarcodeFormat.CODE_39, Z.BarcodeFormat.CODE_93,
+    Z.BarcodeFormat.ITF, Z.BarcodeFormat.EAN_13, Z.BarcodeFormat.UPC_A, Z.BarcodeFormat.CODABAR, Z.BarcodeFormat.DATA_MATRIX, Z.BarcodeFormat.QR_CODE, Z.BarcodeFormat.PDF_417]);
+  const reader = new Z.MultiFormatReader(); reader.setHints(hints);
+  for (const side of [1600, 1000, 2400]) {
+    for (const rot of [0, 90]) {
+      const s = Math.min(1, side / Math.max(bmp.width, bmp.height));
+      const w = Math.round(bmp.width * s), h = Math.round(bmp.height * s);
+      const c = document.createElement('canvas');
+      c.width = rot ? h : w; c.height = rot ? w : h;
+      const g = c.getContext('2d');
+      if (rot) { g.translate(h, 0); g.rotate(Math.PI / 2); }
+      g.drawImage(bmp, 0, 0, w, h);
+      try {
+        const src = new Z.HTMLCanvasElementLuminanceSource(c);
+        const res = reader.decode(new Z.BinaryBitmap(new Z.HybridBinarizer(src)));
+        if (res && res.getText()) return res.getText();
+      } catch (e) { /* not found at this size */ }
+    }
+  }
+  return '';
 }
 const urls = new Map();
 function photoURL(p) { if (!urls.has(p.id)) urls.set(p.id, URL.createObjectURL(p.blob)); return urls.get(p.id); }
@@ -193,7 +222,7 @@ async function vItem() {
   if (S.aiBusy) aiBox = '<div class="note info"><span class="spin"></span> Reading type, serial and TSA barcode…</div>';
   else if (d.aiError) aiBox = `<div class="note warn">${esc(d.aiError)}</div>`;
   else if (ai) aiBox = `<div class="note info">AI suggests <b>${esc(ai.type === 'Other' && ai.type_other ? ai.type_other : ai.type)}</b> (${esc(ai.confidence)} confidence)${ai.notes ? '. ' + esc(ai.notes) : ''}</div>`;
-  else if (!apiKey) aiBox = '<div class="note muted">AI reading is off. Add your Claude API key in Settings to turn it on.</div>';
+  else if (!apiKey) aiBox = '<div class="note warn">Serial numbers can\'t be read automatically until you add your Claude API key. <button class="link" data-a="settings">Open Settings</button></div>';
   else if (!navigator.onLine && d.photos.length) aiBox = '<div class="note muted">No signal. The AI will read these photos after you save, once signal returns.</div>';
   const match = d.match ? `<div class="note ok"><b>Matched from previous visit</b> · ${esc(fmtDate(d.match.date))}${d.match.where ? ', ' + esc(d.match.where) : ''}${d.match.type ? '. Recorded as ' + esc(d.match.type) : ''}.</div>` : '';
   const learn = ai && d.type && d.type !== ai.type ? `<div class="note learn">Got it. I'll remember this unit is a ${esc(d.type)}.</div>` : '';
@@ -296,12 +325,13 @@ async function runDraftAI() {
     d.ai = res;
     if (!d.serial && res.serial) d.serial = res.serial;
     if (!d.barcode && res.barcode) d.barcode = res.barcode;
+    d.readFrom = d.photos.length;
     const mem = await lookupMemory(d.serial, d.barcode);
     if (mem) d.match = mem;
     if (!d.typeTouched) { d.type = (mem && mem.type) || res.type; if (res.type === 'Other') d.typeOther = res.type_other; }
   } catch (e) { d.aiError = friendlyError(e); }
   S.aiBusy = false;
-  if (S.draft === d) render();
+  if (S.draft === d) { render(); if (d.aiAgain) { d.aiAgain = false; if (!d.serial || !d.barcode) runDraftAI(); } }
 }
 
 let queueRunning = false;
@@ -402,10 +432,13 @@ async function addPhotos(files) {
     if (!d.barcode) { const code = await detectBarcode(blob); if (code) { d.barcode = code; toast('Barcode scanned from photo.'); } }
   }
   render();
-  // Read with AI once there are enough photos (or on the first photos if editing an item without AI yet).
-  const n = d.photos.length;
-  if (!d.ai && !S.aiBusy && (n >= MIN_PHOTOS || (before === 0 && n >= 2))) runDraftAI();
+  // Read with AI right away, and again after each new photo while the serial, barcode or type is still missing.
+  if (!d.ai || !d.serial || !d.barcode) {
+    clearTimeout(aiTimer);
+    aiTimer = setTimeout(() => { if (S.draft === d) { if (S.aiBusy) d.aiAgain = true; else runDraftAI(); } }, 1200);
+  }
 }
+let aiTimer;
 
 async function openItem(itemId, laneId, dir) {
   if (itemId) {
