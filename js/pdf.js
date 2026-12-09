@@ -171,5 +171,35 @@ export async function buildReport(r, progress = () => {}) {
     }
   }
   if (!allItems.length) text('No equipment documented yet.', M, y + 10, { color: MUTE });
+
+  // ---- Equipment list: one spreadsheet-style row per item, by terminal then lane ----
+  if (allItems.length) {
+    newPage();
+    text('Equipment list', M, y + 10, { size: 14, bold: true, color: DP });
+    text(`${allItems.length} items, by terminal and lane`, PAGE_W - M, y + 10, { color: MUTE, align: 'right' });
+    y += 22;
+    const cols = [['Terminal', 56], ['Lane', 74], ['In/Out', 44], ['Type', 62], ['Serial number', 134], ['TSA barcode', CW - 370]];
+    const ROW = 16;
+    const head = () => {
+      doc.setFillColor(...DP); doc.rect(M, y, CW, 18, 'F');
+      let x = M; cols.forEach(([c, w]) => { text(c, x + 5, y + 12.5, { size: 8.5, bold: true, color: [255, 255, 255] }); x += w; });
+      y += 18;
+    };
+    head();
+    let n = 0;
+    for (const t of r.terminals) for (const lane of t.lanes) for (const d of ['in', 'out']) for (const it of lane.items.filter((i) => i.dir === d)) {
+      if (y + ROW > BOTTOM) { newPage(); head(); }
+      if (n++ % 2) { doc.setFillColor(...LIGHT); doc.rect(M, y, CW, ROW, 'F'); }
+      const vals = [t.name, lane.name, d === 'in' ? 'In' : 'Out', it.type || '-', it.serial || '-', it.barcode || '-'];
+      let x = M;
+      vals.forEach((v, i) => {
+        doc.setFont('helvetica', 'normal'); doc.setFontSize(8.5);
+        let s = String(v); while (s.length > 1 && doc.getTextWidth(s) > cols[i][1] - 8) s = s.slice(0, -1);
+        text(s, x + 5, y + 11, { size: 8.5 }); x += cols[i][1];
+      });
+      doc.setDrawColor(...GR); doc.setLineWidth(0.4); doc.line(M, y + ROW, M + CW, y + ROW);
+      y += ROW;
+    }
+  }
   return doc.output('blob');
 }
