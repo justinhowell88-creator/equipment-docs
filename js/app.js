@@ -1,6 +1,7 @@
 import { db, uid, getSetting, setSetting, askPersistent, exportBackup, importBackup } from './db.js';
 import { TYPES, readEquipment, friendlyError } from './ai.js';
 import { buildReport } from './pdf.js';
+import { AIRPORTS } from './airports.js';
 import { readText, findCodes, formatBarcode, guessType, warmUp, learnRule } from './ocr.js';
 
 // ---------- helpers ----------
@@ -705,7 +706,24 @@ document.addEventListener('submit', async (e) => {
   const code = f.code.value.trim().toUpperCase(), name = f.name.value.trim();
   if (!code || !name) return;
   await db.put('airports', { id: uid(), code, name });
+  // Remember a name you typed yourself so the same code fills it next time.
+  if (name !== AIRPORTS[code]) { const mine = await getSetting('airportNames', {}); mine[code] = name; await setSetting('airportNames', mine); airportNamesCache = mine; }
   render();
+});
+
+// Typing an airport code fills in the name (US list built in, works offline). You can still change it.
+let airportNamesCache = null;
+document.addEventListener('input', async (e) => {
+  const t = e.target, f = t.closest('[data-f="addAirport"]');
+  if (!f) return;
+  const nameEl = f.elements.namedItem('name');
+  if (t === nameEl) { nameEl.dataset.auto = ''; return; }
+  if (t !== f.elements.namedItem('code')) return;
+  if (nameEl.value && !nameEl.dataset.auto) return; // you typed a name yourself
+  if (!airportNamesCache) airportNamesCache = await getSetting('airportNames', {});
+  const code = t.value.trim().toUpperCase();
+  const found = code.length >= 3 ? (airportNamesCache[code] || AIRPORTS[code] || '') : '';
+  nameEl.value = found; nameEl.dataset.auto = found ? '1' : '';
 });
 
 document.addEventListener('input', (e) => {
