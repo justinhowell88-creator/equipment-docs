@@ -322,7 +322,7 @@ async function vSettings() {
       <button class="btn ghost" data-a="importBackup">Restore from backup</button>
       <div class="sub xs">${esc(usage)}</div></div>
     <button class="btn danger" data-a="wipe">Delete all data on this phone</button>
-    <div class="sub xs center">Equipment Docs v1</div></div>`;
+    <div class="sub xs center">Equipment Docs v1<br>© Justin Howell. All rights reserved.</div></div>`;
 }
 
 const VIEWS = { home: vHome, airport: vAirport, lane: vLane, item: vItem, report: vReport, settings: vSettings };
@@ -693,6 +693,13 @@ document.addEventListener('click', async (e) => {
       S.report = { busy: true, msg: 'Gathering items…' }; render();
       try {
         const data = await collectReport(r);
+        // Unique ID printed on the report and in its QR code, kept here so a copy can be checked later.
+        const rnd = Array.from(crypto.getRandomValues(new Uint8Array(4)), (x) => x.toString(16).padStart(2, '0')).join('').toUpperCase();
+        const dt = new Date(data.date), p2 = (n) => String(n).padStart(2, '0');
+        data.reportId = `EQD-${data.airport.code}-${dt.getFullYear()}${p2(dt.getMonth() + 1)}${p2(dt.getDate())}-${rnd}`;
+        const log = await getSetting('reportLog', []);
+        log.push({ id: data.reportId, date: data.date, airport: data.airport.code, items: data.terminals.reduce((n, t) => n + t.lanes.reduce((m, l) => m + l.items.length, 0), 0) });
+        await setSetting('reportLog', log.slice(-500));
         const blob = await buildReport(data, (msg) => { S.report.msg = msg; render(); });
         const d = new Date(), pad = (n) => String(n).padStart(2, '0');
         const name = `${data.airport.code}_Equipment_${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}.pdf`;

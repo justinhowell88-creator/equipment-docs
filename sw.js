@@ -1,9 +1,9 @@
 // Offline support: keeps the app's own files on the phone so it opens with no signal.
 // Bump VERSION whenever any app file changes.
-const VERSION = 'v13';
+const VERSION = 'v14';
 const CACHE = 'equipdocs-' + VERSION;
 const FILES = ['./', 'index.html', 'styles.css', 'manifest.webmanifest', 'js/app.js', 'js/db.js', 'js/ai.js', 'js/pdf.js', 'js/ocr.js', 'js/airports.js',
-  'vendor/jspdf.umd.min.js', 'vendor/zxing-library-0.23.0.min.js', 'vendor/anthropic-sdk-1.14.0.mjs', 'icons/icon-192.png', 'icons/icon-512.png'];
+  'vendor/jspdf.umd.min.js', 'vendor/zxing-library-0.23.0.min.js', 'vendor/qrcode-generator-1.4.4.js', 'vendor/anthropic-sdk-1.14.0.mjs', 'icons/icon-192.png', 'icons/icon-512.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
